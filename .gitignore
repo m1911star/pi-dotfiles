@@ -1,0 +1,26 @@
+# ── 本机专属，绝不入库 ────────────────────────────────
+local.overrides.json
+
+# ── 凭证：永远不同步 ──────────────────────────────────
+auth.json
+**/auth.json
+*.token
+*.pem
+*.key
+
+# ── 派生物 / 可重新生成 ───────────────────────────────
+node_modules/
+models-store.json
+# 注意：不要在这里忽略 package-lock.json —— skill 自带的 lockfile
+# 需要入库才能保证 apply 时依赖版本可复现。
+
+# ── 运行时状态 ────────────────────────────────────────
+sessions/
+missions/
+run-history.jsonl
+pi-pretty/
+*.mdb
+*.sqlite
+*.db
+
+.DS_Store

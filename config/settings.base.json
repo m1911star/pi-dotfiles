@@ -1,0 +1,19 @@
+{
+  "theme": "dark",
+  "enableInstallTelemetry": false,
+  "defaultProvider": "github-copilot",
+  "defaultModel": "claude-opus-5",
+  "defaultThinkingLevel": "max",
+  "tuiMode": "regular",
+  "packages": [
+    "npm:pi-web-access",
+    "npm:pi-subagents",
+    "npm:context-mode",
+    "npm:pi-memory",
+    "npm:pi-open-tui",
+    "npm:@xynogen/pix-pretty",
+    "npm:pi-markdown-preview",
+    "npm:@juicesharp/rpiv-todo",
+    "npm:@juicesharp/rpiv-ask-user-question"
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "generatedAt": "2026-08-30T11:49:14.900Z",
+  "generatedOn": "Horus-3.local (darwin/arm64)",
+  "pi": {
+    "npmPackage": "@earendil-works/pi-coding-agent",
+    "version": "0.84.4"
+  },
+  "node": {
+    "version": "v24.14.1"
+  },
+  "packages": [
+    "npm:pi-web-access",
+    "npm:pi-subagents",
+    "npm:context-mode",
+    "npm:pi-memory",
+    "npm:pi-open-tui",
+    "npm:@xynogen/pix-pretty",
+    "npm:pi-markdown-preview",
+    "npm:@juicesharp/rpiv-todo",
+    "npm:@juicesharp/rpiv-ask-user-question"
+  ],
+  "extensions": [],
+  "skills": [
+    {
+      "name": "agent-reach",
+      "npmInstall": false
+    },
+    {
+      "name": "find-skills",
+      "npmInstall": false
+    },
+    {
+      "name": "pretty-mermaid",
+      "npmInstall": true
+    }
+  ],
+  "skillLinks": []
+}

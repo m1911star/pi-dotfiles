@@ -1,0 +1,787 @@
+#!/usr/bin/env node
+'use strict';
+/**
+ * pi-sync — 在多台机器之间同步 pi coding agent 的配置与插件。
+ *
+ *   pi-sync export    从本机抽取配置写入仓库
+ *   pi-sync apply     把仓库配置还原到本机
+ *   pi-sync status    对比本机与仓库的差异
+ *   pi-sync doctor    检查还原环境是否就绪
+ *
+ * 设计原则：
+ *   1. 只同步「源」，不同步「派生物」(node_modules / 模型缓存 / 会话历史)
+ *   2. 凭证 (auth.json) 永不进入仓库
+ *   3. 机器专属配置拆到 local.overrides.json（gitignore）
+ *   4. apply 幂等，任何一步都可以重复执行
+ */
+
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const { spawnSync } = require('child_process');
+
+// ─────────────────────────── 路径 ───────────────────────────
+
+const HOME = os.homedir();
+const REPO = path.resolve(__dirname, '..');
+
+const PI_AGENT = process.env.PI_CODING_AGENT_DIR || path.join(HOME, '.pi', 'agent');
+const PI_SKILLS = path.join(PI_AGENT, 'skills');
+const PI_EXTENSIONS = path.join(PI_AGENT, 'extensions');
+const AGENTS_SKILLS = path.join(HOME, '.agents', 'skills');
+const QMD_INDEX = path.join(HOME, '.config', 'qmd', 'index.yml');
+
+const R = {
+  manifest: path.join(REPO, 'manifest.json'),
+  settingsBase: path.join(REPO, 'config', 'settings.base.json'),
+  openTui: path.join(REPO, 'config', 'open-tui.json'),
+  qmdIndex: path.join(REPO, 'config', 'qmd-index.yml'),
+  overrides: path.join(REPO, 'local.overrides.json'),
+  extensions: path.join(REPO, 'extensions'),
+  skills: path.join(REPO, 'skills'),
+};
+
+const PI_NPM_PACKAGE = '@earendil-works/pi-coding-agent';
+
+/** 机器专属：从 settings 拆出去，存进 local.overrides.json */
+const MACHINE_LOCAL_KEYS = [
+  'httpProxy',          // 代理地址每台机器不同，错了会直接断网
+  'shellCommandPrefix', // 通常也嵌了代理
+  'shellPath',
+  'npmCommand',
+  'sessionDir',
+  'externalEditor',
+  'trackingId',
+];
+
+/** 完全不同步：pi 自己会重写 */
+const VOLATILE_KEYS = ['lastChangelogVersion'];
+
+/** 拷贝目录时跳过 */
+const COPY_EXCLUDE = new Set(['node_modules', '.git', '.DS_Store', '.venv', '__pycache__']);
+
+/**
+ * export 时不入库的资源（支持 * 通配符）。
+ *
+ * 适用于「依赖某个宿主 app / 只在某台机器有意义」的东西：
+ * 同步到没装该 app 的机器上不仅无用，还会在系统提示里宣传一个用不了的能力。
+ *
+ * 注意：只影响「本机 → 仓库」，不会删除任何本机文件。
+ * 想重新纳入，把对应条目从数组里删掉再 export 即可。
+ */
+const EXPORT_EXCLUDE = {
+  // Orca 桌面 app 自己管理这三个扩展（文件头带 @orca-managed-pi-extension 标记），
+  // 装了 Orca 的机器会自动重建，没装的机器拿到也跑不起来。
+  extensions: ['orca-*'],
+  skills: [
+    // 发现桩，正文由 `orca` 二进制在运行时提供。
+    'computer-use',
+    // 27MB（字体 + 插图），且查不到可回溯的上游仓库。
+    // 没上游 = 无法声明式还原，但体积占整个仓库的 99.7%。
+    // 权衡后不入库；本机副本不受影响，需要留档请手动另存。
+    'coding-wrapped',
+  ],
+};
+
+/** 极简通配符：只支持 *，匹配整个名字 */
+function matchesAny(name, patterns) {
+  return (patterns || []).some((p) => {
+    if (!p.includes('*')) return p === name;
+    const re = new RegExp('^' + p.split('*').map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$');
+    return re.test(name);
+  });
+}
+
+// ─────────────────────────── 工具 ───────────────────────────
+
+const useColor = process.stdout.isTTY && !process.env.NO_COLOR;
+const c = (code, s) => (useColor ? `\x1b[${code}m${s}\x1b[0m` : s);
+const dim = (s) => c('2', s);
+const bold = (s) => c('1', s);
+const green = (s) => c('32', s);
+const yellow = (s) => c('33', s);
+const red = (s) => c('31', s);
+const cyan = (s) => c('36', s);
+
+let DRY = false;
+const actions = [];
+
+function log(msg) { console.log(msg); }
+function step(icon, msg) { console.log(`  ${icon} ${msg}`); }
+function ok(msg) { step(green('✓'), msg); }
+function skip(msg) { step(dim('·'), dim(msg)); }
+function warn(msg) { step(yellow('!'), msg); }
+function fail(msg) { step(red('✗'), msg); }
+function head(msg) { console.log(`\n${bold(msg)}`); }
+
+function die(msg) {
+  console.error(`\n${red('错误')}: ${msg}\n`);
+  process.exit(1);
+}
+
+function readJson(p, fallback) {
+  try {
+    const raw = fs.readFileSync(p, 'utf8');
+    return JSON.parse(stripJsonComments(raw));
+  } catch (e) {
+    if (fallback !== undefined) return fallback;
+    throw new Error(`无法解析 ${p}: ${e.message}`);
+  }
+}
+
+// 允许 overrides 文件里带 // 注释
+function stripJsonComments(s) {
+  return s.replace(/^\s*\/\/.*$/gm, '');
+}
+
+function writeJson(p, obj) {
+  const body = JSON.stringify(obj, null, 2) + '\n';
+  if (DRY) { actions.push(`写入 ${rel(p)}`); return; }
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, body);
+}
+
+function writeFile(p, body) {
+  if (DRY) { actions.push(`写入 ${rel(p)}`); return; }
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, body);
+}
+
+function rel(p) {
+  if (p.startsWith(REPO + path.sep)) return path.relative(REPO, p);
+  if (p.startsWith(HOME + path.sep)) return '~/' + path.relative(HOME, p);
+  return p;
+}
+
+function exists(p) {
+  try { fs.lstatSync(p); return true; } catch { return false; }
+}
+
+function sha(input) {
+  return crypto.createHash('sha256').update(input).digest('hex').slice(0, 12);
+}
+
+function fileSha(p) {
+  try { return sha(fs.readFileSync(p)); } catch { return null; }
+}
+
+/** 递归拷贝目录，跳过 COPY_EXCLUDE */
+function copyTree(src, dst, opts = {}) {
+  const stat = fs.lstatSync(src);
+  if (stat.isSymbolicLink()) return; // 目录树里的软链不跟随
+  if (stat.isDirectory()) {
+    if (!DRY) fs.mkdirSync(dst, { recursive: true });
+    for (const name of fs.readdirSync(src)) {
+      if (COPY_EXCLUDE.has(name)) continue;
+      copyTree(path.join(src, name), path.join(dst, name), opts);
+    }
+    return;
+  }
+  if (DRY) return;
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  fs.copyFileSync(src, dst);
+  // 保留可执行位
+  try {
+    const mode = stat.mode & 0o777;
+    if (mode & 0o111) fs.chmodSync(dst, mode);
+  } catch {}
+}
+
+/** 目录内容指纹，用于 status 比对（忽略 node_modules） */
+function treeSha(dir) {
+  if (!exists(dir)) return null;
+  const parts = [];
+  (function walk(d, prefix) {
+    let names;
+    try { names = fs.readdirSync(d).sort(); } catch { return; }
+    for (const name of names) {
+      if (COPY_EXCLUDE.has(name)) continue;
+      const full = path.join(d, name);
+      const st = fs.lstatSync(full);
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) walk(full, `${prefix}${name}/`);
+      else parts.push(`${prefix}${name}:${fileSha(full)}`);
+    }
+  })(dir, '');
+  return sha(parts.join('\n'));
+}
+
+function rmrf(p) {
+  if (DRY) { actions.push(`删除 ${rel(p)}`); return; }
+  fs.rmSync(p, { recursive: true, force: true });
+}
+
+function run(cmd, args, opts = {}) {
+  const r = spawnSync(cmd, args, { stdio: opts.quiet ? 'pipe' : 'inherit', encoding: 'utf8', ...opts });
+  return r;
+}
+
+function capture(cmd, args) {
+  const r = spawnSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  if (r.status !== 0) return null;
+  return (r.stdout || '').trim();
+}
+
+function which(bin) {
+  return capture(process.platform === 'win32' ? 'where' : 'which', [bin]);
+}
+
+function deepMerge(base, over) {
+  if (over === null || over === undefined) return base;
+  if (Array.isArray(base) || Array.isArray(over)) return over;
+  if (typeof base !== 'object' || typeof over !== 'object') return over;
+  const out = { ...base };
+  for (const [k, v] of Object.entries(over)) {
+    out[k] = k in base ? deepMerge(base[k], v) : v;
+  }
+  return out;
+}
+
+/** 把绝对 HOME 路径换成占位符，跨机器/跨用户名可移植 */
+const homeToken = (s) => s.split(HOME).join('{{HOME}}');
+const tokenToHome = (s) => s.split('{{HOME}}').join(HOME);
+
+// ─────────────────────────── export ───────────────────────────
+
+function cmdExport() {
+  head('从本机导出配置 → 仓库');
+
+  if (!exists(PI_AGENT)) die(`找不到 pi 配置目录: ${PI_AGENT}`);
+
+  const manifest = {
+    generatedAt: new Date().toISOString(),
+    generatedOn: `${os.hostname()} (${process.platform}/${process.arch})`,
+    pi: {},
+    node: { version: process.version },
+    packages: [],
+    extensions: [],
+    skills: [],
+    skillLinks: [],
+  };
+
+  // ── 1. settings.json → base + 报告本机专属键 ──
+  head('settings.json');
+  const liveSettings = readJson(path.join(PI_AGENT, 'settings.json'), null);
+  if (!liveSettings) {
+    warn('本机没有 settings.json，跳过');
+  } else {
+    const base = {};
+    const local = {};
+    for (const [k, v] of Object.entries(liveSettings)) {
+      if (VOLATILE_KEYS.includes(k)) continue;
+      if (MACHINE_LOCAL_KEYS.includes(k)) local[k] = v;
+      else base[k] = v;
+    }
+    writeJson(R.settingsBase, base);
+    ok(`config/settings.base.json  ${dim(`(${Object.keys(base).length} 项)`)}`);
+
+    if (Object.keys(local).length) {
+      warn(`以下键判定为本机专属，${bold('不入库')}，请确认 local.overrides.json 里有：`);
+      for (const k of Object.keys(local)) {
+        const preview = JSON.stringify(local[k]).slice(0, 60);
+        console.log(`      ${cyan(k)} = ${dim(preview)}`);
+      }
+      // 首次导出时，帮用户把当前值落到 local.overrides.json
+      if (!exists(R.overrides)) {
+        writeJson(R.overrides, local);
+        ok(`已生成 local.overrides.json（gitignore，仅本机）`);
+      }
+    }
+    manifest.packages = Array.isArray(base.packages) ? base.packages : [];
+  }
+
+  // ── 2. open-tui.json ──
+  head('open-tui.json');
+  const openTuiSrc = path.join(PI_AGENT, 'open-tui.json');
+  if (exists(openTuiSrc)) {
+    writeFile(R.openTui, fs.readFileSync(openTuiSrc, 'utf8'));
+    ok('config/open-tui.json');
+  } else skip('本机无 open-tui.json');
+
+  // ── 3. 本地扩展 ──
+  head('本地扩展 (~/.pi/agent/extensions)');
+  if (!DRY) rmrf(R.extensions);
+  if (exists(PI_EXTENSIONS)) {
+    const names = fs.readdirSync(PI_EXTENSIONS).filter((n) => !COPY_EXCLUDE.has(n));
+    let kept = 0;
+    for (const name of names) {
+      if (matchesAny(name, EXPORT_EXCLUDE.extensions)) {
+        skip(`${name}  —— 已排除 (EXPORT_EXCLUDE.extensions)`);
+        continue;
+      }
+      copyTree(path.join(PI_EXTENSIONS, name), path.join(R.extensions, name));
+      manifest.extensions.push(name);
+      ok(`extensions/${name}`);
+      kept++;
+    }
+    if (!kept) skip('无需入库的本地扩展');
+  } else skip('本机无 extensions 目录');
+
+  // ── 4. Skills ──
+  head('Skills (~/.agents/skills)');
+  if (!DRY) rmrf(R.skills);
+  if (exists(AGENTS_SKILLS)) {
+    for (const name of fs.readdirSync(AGENTS_SKILLS)) {
+      if (COPY_EXCLUDE.has(name)) continue;
+      const src = path.join(AGENTS_SKILLS, name);
+      if (!fs.lstatSync(src).isDirectory()) continue;
+      if (matchesAny(name, EXPORT_EXCLUDE.skills)) {
+        skip(`${name}  —— 已排除 (EXPORT_EXCLUDE.skills)`);
+        continue;
+      }
+      copyTree(src, path.join(R.skills, name));
+      const hasPkg = exists(path.join(src, 'package.json'));
+      manifest.skills.push({ name, npmInstall: hasPkg });
+      ok(`skills/${name}${hasPkg ? dim('  (需 npm install)') : ''}`);
+    }
+  } else skip('本机无 ~/.agents/skills');
+
+  // ── 5. ~/.pi/agent/skills 里的软链 ──
+  head('Skill 软链 (~/.pi/agent/skills)');
+  if (exists(PI_SKILLS)) {
+    for (const name of fs.readdirSync(PI_SKILLS)) {
+      const full = path.join(PI_SKILLS, name);
+      const st = fs.lstatSync(full);
+      if (matchesAny(name, EXPORT_EXCLUDE.skills)) {
+        // 跟着 skill 一起排除，否则 apply 会建出一条断链
+        skip(`${name}  —— 已排除 (EXPORT_EXCLUDE.skills)`);
+        continue;
+      }
+      if (st.isSymbolicLink()) {
+        const target = fs.readlinkSync(full);
+        manifest.skillLinks.push({ name, target });
+        ok(`${name} → ${dim(target)}`);
+      } else if (st.isDirectory()) {
+        // 真实目录：也一并纳入仓库
+        copyTree(full, path.join(R.skills, '__pi_agent__', name));
+        manifest.skills.push({ name, npmInstall: exists(path.join(full, 'package.json')), into: 'pi-agent' });
+        ok(`skills/__pi_agent__/${name} ${dim('(实体目录)')}`);
+      }
+    }
+    if (!manifest.skillLinks.length) skip('无软链');
+  } else skip('本机无 ~/.pi/agent/skills');
+
+  // ── 6. qmd 索引配置 (pi-memory 依赖) ──
+  head('qmd 索引 (~/.config/qmd/index.yml)');
+  if (exists(QMD_INDEX)) {
+    writeFile(R.qmdIndex, homeToken(fs.readFileSync(QMD_INDEX, 'utf8')));
+    ok('config/qmd-index.yml  ' + dim('(绝对路径已替换为 {{HOME}})'));
+  } else skip('本机无 qmd 配置');
+
+  // ── 7. 版本信息 ──
+  head('版本');
+  const piBin = which('pi');
+  const piVersion = piBin ? capture('pi', ['--version']) : null;
+  manifest.pi = { npmPackage: PI_NPM_PACKAGE, version: piVersion || 'unknown' };
+  ok(`pi ${piVersion || dim('未安装')}`);
+  ok(`node ${process.version}`);
+  ok(`${manifest.packages.length} 个 pi 插件包`);
+
+  writeJson(R.manifest, manifest);
+
+  if (DRY) {
+    head('DRY RUN — 以上均未真正写入');
+    return;
+  }
+
+  head('导出完成');
+  log(dim(`  仓库: ${REPO}`));
+  log(dim('  下一步: cd ~/pi-dotfiles && git add -A && git commit -m "sync" && git push'));
+}
+
+// ─────────────────────────── apply ───────────────────────────
+
+function cmdApply(opts) {
+  head('从仓库还原配置 → 本机');
+
+  const manifest = readJson(R.manifest, null);
+  if (!manifest) die(`仓库里没有 manifest.json，请先在源机器上运行 pi-sync export`);
+
+  log(dim(`  来源: ${manifest.generatedOn}`));
+  log(dim(`  时间: ${manifest.generatedAt}`));
+
+  // ── 1. settings.json = base + local overrides ──
+  head('settings.json');
+  const base = readJson(R.settingsBase, null);
+  if (base) {
+    let overrides = {};
+    if (exists(R.overrides)) {
+      overrides = readJson(R.overrides, {});
+      delete overrides._comment;
+      ok(`叠加 local.overrides.json ${dim(`(${Object.keys(overrides).length} 项)`)}`);
+    } else {
+      warn('没有 local.overrides.json —— 本机将不设置代理等专属配置');
+      warn(dim('  如需代理: cp local.overrides.example.json local.overrides.json 后编辑'));
+    }
+
+    const target = path.join(PI_AGENT, 'settings.json');
+    const live = readJson(target, {});
+    const merged = deepMerge(base, overrides);
+    // 保留 pi 自己维护的易变键，避免触发无意义的 changelog 弹窗
+    for (const k of VOLATILE_KEYS) if (k in live) merged[k] = live[k];
+
+    backup(target);
+    writeJson(target, merged);
+    ok(`~/.pi/agent/settings.json ${dim(`(${Object.keys(merged).length} 项)`)}`);
+  } else skip('仓库无 settings.base.json');
+
+  // ── 2. open-tui.json ──
+  head('open-tui.json');
+  if (exists(R.openTui)) {
+    const target = path.join(PI_AGENT, 'open-tui.json');
+    backup(target);
+    writeFile(target, fs.readFileSync(R.openTui, 'utf8'));
+    ok('~/.pi/agent/open-tui.json');
+  } else skip('仓库无 open-tui.json');
+
+  // ── 3. 扩展 ──
+  head('本地扩展');
+  if (exists(R.extensions)) {
+    for (const name of fs.readdirSync(R.extensions)) {
+      if (COPY_EXCLUDE.has(name)) continue;
+      copyTree(path.join(R.extensions, name), path.join(PI_EXTENSIONS, name));
+      ok(`~/.pi/agent/extensions/${name}`);
+    }
+  } else skip('仓库无 extensions');
+
+  // ── 4. Skills ──
+  head('Skills');
+  const npmInstallDirs = [];
+  if (exists(R.skills)) {
+    for (const name of fs.readdirSync(R.skills)) {
+      if (COPY_EXCLUDE.has(name) || name === '__pi_agent__') continue;
+      const dst = path.join(AGENTS_SKILLS, name);
+      copyTree(path.join(R.skills, name), dst);
+      ok(`~/.agents/skills/${name}`);
+      if (exists(path.join(dst, 'package.json'))) npmInstallDirs.push(dst);
+    }
+    const piAgentSkills = path.join(R.skills, '__pi_agent__');
+    if (exists(piAgentSkills)) {
+      for (const name of fs.readdirSync(piAgentSkills)) {
+        if (COPY_EXCLUDE.has(name)) continue;
+        const dst = path.join(PI_SKILLS, name);
+        copyTree(path.join(piAgentSkills, name), dst);
+        ok(`~/.pi/agent/skills/${name}`);
+        if (exists(path.join(dst, 'package.json'))) npmInstallDirs.push(dst);
+      }
+    }
+  } else skip('仓库无 skills');
+
+  // ── 5. 软链 ──
+  head('Skill 软链');
+  const links = manifest.skillLinks || [];
+  if (links.length) {
+    if (!DRY) fs.mkdirSync(PI_SKILLS, { recursive: true });
+    for (const { name, target } of links) {
+      const linkPath = path.join(PI_SKILLS, name);
+      if (DRY) { ok(`${name} → ${target} ${dim('(dry-run)')}`); continue; }
+      try {
+        if (exists(linkPath)) fs.rmSync(linkPath, { recursive: true, force: true });
+        fs.symlinkSync(target, linkPath);
+        const resolved = path.resolve(PI_SKILLS, target);
+        if (exists(resolved)) ok(`${name} → ${dim(target)}`);
+        else warn(`${name} → ${target} ${red('(目标不存在)')}`);
+      } catch (e) {
+        fail(`${name}: ${e.message}`);
+      }
+    }
+  } else skip('无软链需要重建');
+
+  // ── 6. qmd 索引 ──
+  head('qmd 索引');
+  if (exists(R.qmdIndex)) {
+    backup(QMD_INDEX);
+    writeFile(QMD_INDEX, tokenToHome(fs.readFileSync(R.qmdIndex, 'utf8')));
+    ok(`~/.config/qmd/index.yml ${dim('({{HOME}} 已展开)')}`);
+  } else skip('仓库无 qmd 配置');
+
+  // ── 7. skills 的 npm 依赖 ──
+  head('Skill 依赖 (npm install)');
+  if (opts.skipNpm) {
+    skip('--skip-npm 已跳过');
+  } else if (!npmInstallDirs.length) {
+    skip('没有 skill 需要装依赖');
+  } else if (DRY) {
+    for (const d of npmInstallDirs) ok(`npm install @ ${rel(d)} ${dim('(dry-run)')}`);
+  } else {
+    for (const d of npmInstallDirs) {
+      process.stdout.write(`  ${dim('…')} npm install @ ${rel(d)}\n`);
+      const r = run('npm', ['install', '--no-audit', '--no-fund', '--loglevel', 'error'], { cwd: d, quiet: true });
+      if (r.status === 0) ok(`${path.basename(d)} 依赖就绪`);
+      else fail(`${path.basename(d)} npm install 失败: ${(r.stderr || '').trim().split('\n')[0]}`);
+    }
+  }
+
+  // ── 8. pi 插件包 ──
+  head('pi 插件包');
+  const pkgs = manifest.packages || [];
+  if (opts.skipPackages) {
+    skip('--skip-packages 已跳过');
+    if (pkgs.length) log(dim(`      手动执行: ${pkgs.map((p) => `pi install ${p}`).join(' && ')}`));
+  } else if (!pkgs.length) {
+    skip('无插件包');
+  } else if (!which('pi')) {
+    warn('pi 未安装，跳过插件安装');
+    log(dim(`      先执行: npm i -g ${PI_NPM_PACKAGE}@${manifest.pi.version}`));
+  } else if (DRY) {
+    for (const p of pkgs) ok(`pi install ${p} ${dim('(dry-run)')}`);
+  } else {
+    for (const p of pkgs) {
+      process.stdout.write(`  ${dim('…')} pi install ${p}\n`);
+      const r = run('pi', ['install', p], { quiet: true });
+      if (r.status === 0) ok(p);
+      else fail(`${p}: ${(r.stderr || r.stdout || '').trim().split('\n').slice(-1)[0]}`);
+    }
+  }
+
+  if (DRY) { head('DRY RUN — 以上均未真正写入'); return; }
+
+  // ── 收尾提示 ──
+  head('还原完成 · 剩下这几步需要你手动做');
+  log(`  ${yellow('1.')} 登录模型提供方（凭证从不同步）:`);
+  log(dim(`       启动 pi 后执行  /login  ${manifest.pi ? '' : ''}`));
+  const prov = (base && base.defaultProvider) || 'github-copilot';
+  log(dim(`       当前默认 provider = ${prov}`));
+  log(`  ${yellow('2.')} 刷新模型列表:  ${cyan('pi update --models')}`);
+  log(`  ${yellow('3.')} 校验:  ${cyan('pi-sync status')}`);
+}
+
+function backup(p) {
+  if (DRY || !exists(p)) return;
+  const bak = `${p}.pi-sync.bak`;
+  try { fs.copyFileSync(p, bak); } catch {}
+}
+
+// ─────────────────────────── status ───────────────────────────
+
+function cmdStatus() {
+  head('本机 ↔ 仓库 差异');
+
+  const manifest = readJson(R.manifest, null);
+  if (!manifest) die('仓库里没有 manifest.json');
+
+  let drift = 0;
+  const row = (label, state, note) => {
+    const icon = state === 'same' ? green('✓') : state === 'missing' ? red('✗') : yellow('≠');
+    if (state !== 'same') drift++;
+    console.log(`  ${icon} ${label.padEnd(38)} ${dim(note || '')}`);
+  };
+
+  // settings：拿合并结果和线上比
+  const base = readJson(R.settingsBase, null);
+  if (base) {
+    const overrides = exists(R.overrides) ? readJson(R.overrides, {}) : {};
+    delete overrides._comment;
+    const expect = deepMerge(base, overrides);
+    const live = readJson(path.join(PI_AGENT, 'settings.json'), null);
+    if (!live) row('settings.json', 'missing', '本机不存在');
+    else {
+      const norm = (o) => {
+        const x = { ...o };
+        for (const k of VOLATILE_KEYS) delete x[k];
+        return JSON.stringify(sortKeys(x));
+      };
+      const same = norm(expect) === norm(live);
+      const diffKeys = same ? [] : diffKeyList(expect, live);
+      row('settings.json', same ? 'same' : 'diff', same ? '' : `差异键: ${diffKeys.join(', ')}`);
+    }
+  }
+
+  // open-tui
+  if (exists(R.openTui)) {
+    const live = path.join(PI_AGENT, 'open-tui.json');
+    row('open-tui.json', !exists(live) ? 'missing' : fileSha(R.openTui) === fileSha(live) ? 'same' : 'diff');
+  }
+
+  // 扩展
+  if (exists(R.extensions)) {
+    for (const name of fs.readdirSync(R.extensions)) {
+      if (COPY_EXCLUDE.has(name)) continue;
+      const live = path.join(PI_EXTENSIONS, name);
+      row(`extensions/${name}`, !exists(live) ? 'missing' : fileSha(path.join(R.extensions, name)) === fileSha(live) ? 'same' : 'diff');
+    }
+  }
+
+  // skills
+  if (exists(R.skills)) {
+    for (const name of fs.readdirSync(R.skills)) {
+      if (COPY_EXCLUDE.has(name) || name === '__pi_agent__') continue;
+      const live = path.join(AGENTS_SKILLS, name);
+      row(`skills/${name}`, !exists(live) ? 'missing' : treeSha(path.join(R.skills, name)) === treeSha(live) ? 'same' : 'diff');
+    }
+  }
+
+  // 软链
+  for (const { name, target } of manifest.skillLinks || []) {
+    const p = path.join(PI_SKILLS, name);
+    let state = 'missing';
+    let note = '';
+    try {
+      if (fs.lstatSync(p).isSymbolicLink()) {
+        const actual = fs.readlinkSync(p);
+        state = actual === target ? 'same' : 'diff';
+        if (state === 'diff') note = `指向 ${actual}`;
+      } else { state = 'diff'; note = '不是软链'; }
+    } catch {}
+    row(`link ${name}`, state, note);
+  }
+
+  // qmd
+  if (exists(R.qmdIndex)) {
+    const same = exists(QMD_INDEX) && homeToken(fs.readFileSync(QMD_INDEX, 'utf8')) === fs.readFileSync(R.qmdIndex, 'utf8');
+    row('qmd/index.yml', !exists(QMD_INDEX) ? 'missing' : same ? 'same' : 'diff');
+  }
+
+  // 插件包
+  head('pi 插件包');
+  const liveSettings = readJson(path.join(PI_AGENT, 'settings.json'), {});
+  const livePkgs = new Set(liveSettings.packages || []);
+  const npmDir = path.join(PI_AGENT, 'npm', 'node_modules');
+  for (const p of manifest.packages || []) {
+    const name = p.replace(/^npm:/, '').replace(/@[^@/]+$/, (m) => (p.lastIndexOf('@') > 4 ? '' : m));
+    const installed = exists(path.join(npmDir, name.replace(/@[\d.].*$/, '')));
+    const declared = livePkgs.has(p);
+    if (declared && installed) row(p, 'same', '已声明 + 已安装');
+    else if (declared) row(p, 'diff', '已声明但 node_modules 缺失');
+    else row(p, 'missing', '未声明');
+  }
+
+  // 版本
+  head('版本');
+  const piVersion = which('pi') ? capture('pi', ['--version']) : null;
+  const wantPi = manifest.pi && manifest.pi.version;
+  if (!piVersion) row('pi', 'missing', `期望 ${wantPi}`);
+  else row('pi', piVersion === wantPi ? 'same' : 'diff', `本机 ${piVersion} / 仓库 ${wantPi}`);
+  row('node', 'same', `${process.version} ${dim(`(仓库导出时 ${manifest.node && manifest.node.version})`)}`);
+
+  head(drift === 0 ? green('完全一致') : yellow(`${drift} 处差异`));
+  if (drift) log(dim('  同步本机→仓库: pi-sync export     仓库→本机: pi-sync apply'));
+}
+
+function sortKeys(o) {
+  if (Array.isArray(o) || typeof o !== 'object' || o === null) return o;
+  return Object.fromEntries(Object.keys(o).sort().map((k) => [k, sortKeys(o[k])]));
+}
+
+function diffKeyList(a, b) {
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  const out = [];
+  for (const k of keys) {
+    if (VOLATILE_KEYS.includes(k)) continue;
+    if (JSON.stringify(sortKeys(a[k])) !== JSON.stringify(sortKeys(b[k]))) out.push(k);
+  }
+  return out.length ? out : ['(无)'];
+}
+
+// ─────────────────────────── doctor ───────────────────────────
+
+function cmdDoctor() {
+  head('环境检查');
+  const manifest = readJson(R.manifest, null);
+  let bad = 0;
+  const check = (label, good, note) => {
+    if (good) ok(`${label} ${dim(note || '')}`);
+    else { fail(`${label} ${note || ''}`); bad++; }
+  };
+
+  const nodeMajor = parseInt(process.version.slice(1), 10);
+  check('node', nodeMajor >= 20, `${process.version}${nodeMajor >= 20 ? '' : ' — 需要 >= 20'}`);
+  check('npm', !!which('npm'), which('npm') ? capture('npm', ['-v']) : '未安装');
+  check('git', !!which('git'), which('git') || '未安装');
+
+  const piBin = which('pi');
+  if (piBin) {
+    const v = capture('pi', ['--version']);
+    const want = manifest && manifest.pi && manifest.pi.version;
+    check('pi', true, `${v}${want && v !== want ? yellow(`  (仓库记录 ${want})`) : ''}`);
+  } else {
+    const want = (manifest && manifest.pi && manifest.pi.version) || 'latest';
+    check('pi', false, `未安装 — 执行 npm i -g ${PI_NPM_PACKAGE}@${want}`);
+  }
+
+  head('仓库内容');
+  check('manifest.json', !!manifest);
+  check('config/settings.base.json', exists(R.settingsBase));
+  check('local.overrides.json', exists(R.overrides), exists(R.overrides) ? '(本机专属配置已就位)' : '(不存在 — 代理等配置将为空)');
+  const extCount = exists(R.extensions) ? fs.readdirSync(R.extensions).filter((n) => !COPY_EXCLUDE.has(n)).length : 0;
+  ok(`extensions/ ${dim(extCount ? `${extCount} 个` : '无（已全部排除或本就没有）')}`);
+  check('skills/', exists(R.skills), exists(R.skills) ? `${fs.readdirSync(R.skills).filter((n) => n !== '__pi_agent__').length} 个` : '');
+
+  head('安全自检');
+  const leaked = [];
+  for (const p of ['auth.json', 'config/auth.json']) {
+    if (exists(path.join(REPO, p))) leaked.push(p);
+  }
+  const gitignore = fs.readFileSync(path.join(REPO, '.gitignore'), 'utf8');
+  check('auth.json 未入库', leaked.length === 0, leaked.join(', '));
+  check('.gitignore 覆盖 local.overrides.json', gitignore.includes('local.overrides.json'));
+  check('.gitignore 覆盖 node_modules', gitignore.includes('node_modules'));
+
+  // 仓库里是否混进了疑似密钥
+  const suspicious = [];
+  (function scan(d, depth) {
+    if (depth > 3) return;
+    for (const name of fs.readdirSync(d)) {
+      if (COPY_EXCLUDE.has(name)) continue;
+      const full = path.join(d, name);
+      const st = fs.lstatSync(full);
+      if (st.isDirectory()) scan(full, depth + 1);
+      else if (/^(auth|credentials|secrets?)\.(json|ya?ml)$/i.test(name)) suspicious.push(rel(full));
+    }
+  })(REPO, 0);
+  check('无疑似凭证文件', suspicious.length === 0, suspicious.join(', '));
+
+  head(bad === 0 ? green('全部通过') : red(`${bad} 项需要处理`));
+  process.exitCode = bad ? 1 : 0;
+}
+
+// ─────────────────────────── CLI ───────────────────────────
+
+const USAGE = `
+${bold('pi-sync')} — pi agent 配置多机同步
+
+  ${cyan('pi-sync export')}     从本机抽取配置 → 仓库
+  ${cyan('pi-sync apply')}      仓库配置 → 还原到本机
+  ${cyan('pi-sync status')}     对比本机与仓库的差异
+  ${cyan('pi-sync doctor')}     检查环境是否就绪 + 安全自检
+
+选项:
+  --dry-run          只打印将要做什么，不写任何文件 (export/apply)
+  --skip-packages    apply 时不执行 pi install
+  --skip-npm         apply 时不为 skill 执行 npm install
+
+同步范围:
+  ${green('会同步')}  settings.json(去掉本机专属键) · open-tui.json · 本地扩展
+           · skills(排除 node_modules) · skill 软链 · qmd 索引 · 插件包声明
+  ${red('不同步')}  auth.json(凭证) · models-store.json(缓存) · sessions/
+           · missions/ · run-history · context-mode 索引库 · node_modules
+`;
+
+function main() {
+  const argv = process.argv.slice(2);
+  const cmd = argv.find((a) => !a.startsWith('-'));
+  DRY = argv.includes('--dry-run');
+  const opts = {
+    skipPackages: argv.includes('--skip-packages'),
+    skipNpm: argv.includes('--skip-npm'),
+  };
+
+  if (DRY) log(yellow('\n[DRY RUN] 不会写入任何文件'));
+
+  switch (cmd) {
+    case 'export': return cmdExport();
+    case 'apply': return cmdApply(opts);
+    case 'status': return cmdStatus();
+    case 'doctor': return cmdDoctor();
+    default:
+      log(USAGE);
+      process.exitCode = cmd ? 1 : 0;
+  }
+}
+
+try {
+  main();
+} catch (e) {
+  die(e && e.stack ? e.stack : String(e));
+}
